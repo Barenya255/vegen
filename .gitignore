@@ -1,0 +1,11 @@
+build-*/
+*.o
+*.so
+*.dylib
+*.dSYM/
+*.sw?
+*.tmp
+/*.ll
+/a.out
+/vec_output
+cscope.*
