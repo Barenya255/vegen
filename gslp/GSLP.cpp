@@ -63,7 +63,7 @@ static cl::list<std::string>
 
 
 static cl::opt<std::string>
-    Filter("filter",
+    Filter("vegen-filter",
            cl::desc("only run on function names containing this substring"));
 
 static cl::opt<bool> DisableUnrolling("no-unroll", cl::desc("Don't unroll"),
@@ -174,7 +174,7 @@ bool isSupported(InstBinding *Inst, const llvm::Function &F,
 
 } // namespace
 
-char GSLP::ID = 0;
+char GSLP::ID = 1;
 
 static SmallVector<Value *, 4>
 collectReductionElements(Instruction *I,
@@ -326,6 +326,12 @@ bool GSLP::runOnFunction(Function &F) {
 
   DenseMap<Loop *, UnrolledLoopTy> DupToOrigLoopMap;
   DenseMap<Instruction *, UnrolledInstruction> UnrolledIterations;
+
+
+	/* Barenya: Store annotated loads and stores together. */
+	std::vector<Instruction*> AnnotatedLoads;
+	std::vector<Instruction*> AnnotatedStores;
+
   if (!DisableUnrolling && !TestCodeGen) {
     AssumptionCache AC(F);
     DenseMap<Loop *, unsigned> UFs;
@@ -345,6 +351,7 @@ bool GSLP::runOnFunction(Function &F) {
   VectorPackSet Packs(&F);
   if (!TestCodeGen)
     optimizeBottomUp(Packs, &Pkr, SeedOperands);
+
 
   IntrinsicBuilder Builder(*InstWrappers);
   errs() << "Generating vector code\n";

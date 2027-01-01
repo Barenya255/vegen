@@ -43,6 +43,19 @@ static bool shouldSkip(const VectorPack *VP) {
   // VP->getProducer()->getName().contains("builtin");
 }
 
+
+static bool isSmartNIC(const Instruction &I) {
+  if (MDNode *List = I.getMetadata(LLVMContext::MD_alias_scope))
+    for (const MDOperand &Op : List->operands())
+      if (auto *Scope = dyn_cast<MDNode>(Op))
+        if (Scope->getNumOperands() > 0)
+          if (auto *Name = dyn_cast<MDString>(Scope->getOperand(0)))
+            if (Name->getString() == "SmartNIC::Packet")
+              return true;
+  return false;
+}
+
+
 namespace {
 
 class VectorCodeGen {
@@ -625,6 +638,42 @@ static AllocaInst *createAlloca(Type *Ty, const Twine &Name, BasicBlock *BB) {
   return new AllocaInst(Ty, 0, Name, BB);
 }
 
+static Value *callRuntime(IntrinsicInst *G, BasicBlock *Entry) 
+{
+  Module *M = G->getModule();
+  Value *Ptrs = G->getArgOperand(0);
+  Value *Mask = G->getArgOperand(2);
+  Value *Fallback = G->getArgOperand(3);
+  auto *VecTy = cast<FixedVectorType>(G->getType());
+  unsigned Lanes = VecTy->getNumElements();
+  unsigned Size =
+      M->getDataLayout().getTypeStoreSize(VecTy->getElementType()).getFixedSize();
+
+  // Two buffers on the stack
+  Value *PtrBuf = createAlloca(Ptrs->getType(), "smartnic.ptrs", Entry);
+  Value *Dst = createAlloca(VecTy, "smartnic.dst", Entry);
+
+  // Fill them in
+  IRBuilder<> B(G);
+  B.CreateStore(Ptrs, PtrBuf);
+  B.CreateStore(Fallback, Dst);
+  Value *Bits =
+      B.CreateZExt(B.CreateBitCast(Mask, B.getIntNTy(Lanes)), B.getInt64Ty());
+
+  // smartnic_gather(dst, ptrs, mask, lanes, size)
+  Type *I8P = B.getInt8PtrTy();
+  FunctionCallee Fn =
+      M->getOrInsertFunction("smartnic_gather", B.getVoidTy(), I8P, I8P,
+                             B.getInt64Ty(), B.getInt32Ty(), B.getInt32Ty());
+  B.CreateCall(Fn, {B.CreateBitCast(Dst, I8P), B.CreateBitCast(PtrBuf, I8P),
+                    Bits, B.getInt32(Lanes), B.getInt32(Size)});
+
+  // Read the result back and remove the gather
+  Value *Result = B.CreateLoad(VecTy, Dst);
+  G->eraseFromParent();
+  return Result;
+}
+
 std::pair<BasicBlock *, BasicBlock *>
 VectorCodeGen::emitLoop(VLoop &VL, BasicBlock *Preheader) {
   BasicBlock *Header = nullptr;
@@ -907,10 +956,13 @@ VectorCodeGen::emitLoop(VLoop &VL, BasicBlock *Preheader) {
 
       // Now we can emit the vector instruction
       ArrayRef<Value *> Vals = VP->getOrderedValues();
-      if (VP->isLoad())
-        VecInst =
-            VP->emitVectorLoad(Operands, getLoadStoreMask(Vals, &VL), UseScalar, Builder);
-      else if (VP->isStore()) {
+			if (VP->isLoad()) {
+				VecInst =
+						VP->emitVectorLoad(Operands, getLoadStoreMask(Vals, &VL), UseScalar, Builder);
+				auto *G = dyn_cast<IntrinsicInst>(VecInst);
+				if (G && G->getIntrinsicID() == Intrinsic::masked_gather && isSmartNIC(*G))
+					VecInst = callRuntime(G, Entry);
+			} else if (VP->isStore()) {
         VecInst =
             VP->emitVectorStore(Operands, getLoadStoreMask(Vals, &VL), UseScalar, Builder);
       } else {
@@ -1042,7 +1094,7 @@ void VectorCodeGen::run() {
   emitLoop(Pkr.getTopVLoop(), nullptr);
 
   if (DumpBeforeErasingOldBlocks)
-    F->dump();
+    F->print(errs());
 
   // Remove the old blocks
   for (auto *BB : OldBlocks)
@@ -1067,7 +1119,7 @@ void VectorCodeGen::run() {
       I->deleteValue();
 
   if (DumpAfterErasingOldBlocks)
-    F->dump();
+    F->print(errs());
 
   auto *RetTy = F->getReturnType();
   for (auto &BB : *F) {
